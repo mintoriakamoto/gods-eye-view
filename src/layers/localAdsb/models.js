@@ -1,20 +1,23 @@
 import { selectModelEligible } from '../../data/modelEligibility.js';
 import { fromDegrees, toLonLatH } from '../../geo/ellipsoid.js';
-import { horizonFrom } from '../../geo/horizon.js';
+import { Horizon, horizonInto } from '../../geo/horizon.js';
 import {
   distanceSquared,
   dot,
   RADIANS_PER_DEGREE,
   sub,
 } from '../../geo/vector.js';
-import { aircraftLayerModelSpec } from '../flights/modelSpec.js';
+import {
+  aircraftLayerModelSpec,
+  modelAircraftOfClass,
+} from '../flights/modelSpec.js';
 import {
   fleetModelSet,
   fleetPartTable,
   loadFleetModelSet,
 } from '../../data/fleetModels.js';
 import { aircraftLayerPartState } from '../../data/modelPartDrivers.js';
-import { KNOT_MPS } from '../../data/units.js';
+import { FOOT_M, KNOT_MPS } from '../../data/units.js';
 import {
   FLEET_DR_INTERVAL_MS,
   MODEL_ADD_M,
@@ -31,6 +34,13 @@ import {
 
 const WHITE = Object.freeze([1, 1, 1, 1]);
 
+/** The feed's feet per minute in metres per second; null without a rate. */
+export function verticalRateMps(record) {
+  return Number.isFinite(record.verticalRateFpm)
+    ? (record.verticalRateFpm * FOOT_M) / 60
+    : null;
+}
+
 /** Whether `point` is inside the eye's view cone (`pose`), a metre's slack. */
 function inView(pose, point) {
   const v = sub(point, pose.position);
@@ -44,13 +54,19 @@ function inView(pose, point) {
   );
 }
 
-/** The fleet model an aircraft draws with: its adsbdb type, else its emitter category. */
-const specOf = (marker) =>
-  aircraftLayerModelSpec({
-    typeCode: marker?.typeCode,
-    category: marker?.category,
-    callsign: marker?.record?.callsign,
-  });
+/** The fleet model an aircraft draws with: its adsbdb type, else its emitter
+ *  category; a ground transmitter, classed a station, the ground station's mast. */
+export const specOf = (marker) =>
+  aircraftLayerModelSpec(
+    modelAircraftOfClass(
+      {
+        typeCode: marker?.typeCode,
+        category: marker?.category,
+        callsign: marker?.record?.callsign,
+      },
+      marker?.klass,
+    ),
+  );
 
 /**
  * 3D models for Local ADS-B aircraft under the DISPLAY rail's 3D toggle,
@@ -189,11 +205,8 @@ export function createLocalAdsbModels({
       onGround: marker.onGround === true,
       heightAboveGroundM: null,
       altitudeM:
-        finite(record.altitudeFt) === null ? null : record.altitudeFt * 0.3048,
-      verticalRateMps:
-        finite(record.verticalRateFpm) === null
-          ? null
-          : (record.verticalRateFpm * 0.3048) / 60,
+        finite(record.altitudeFt) === null ? null : record.altitudeFt * FOOT_M,
+      verticalRateMps: verticalRateMps(record),
       speedMps,
     });
   }
@@ -237,6 +250,9 @@ export function createLocalAdsbModels({
     return fromDegrees(at.lon, at.lat, height + (record?.bellyM || 0));
   }
 
+  // The frame's horizon test, made again from each frame's eye.
+  const frameHorizon = new Horizon();
+
   return {
     /** Ids whose model admission is current; the layer enriches these. */
     get eligible() {
@@ -265,7 +281,7 @@ export function createLocalAdsbModels({
         lastEligibilityAt = nowMs;
         refreshEligibility(markers, preferences, pose);
       }
-      const horizon = horizonFrom(pose.position);
+      const horizon = horizonInto(frameHorizon, pose.position);
       const items = [];
       for (const [id, marker] of markers) {
         const record = models.get(id);

@@ -1,3 +1,4 @@
+import { bindLayerFinder, createLayerFinder } from '../ui/layerFinderFilter.js';
 import { bindFakeCesiumCamera } from '../testSupport/fakeCameraPort.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -85,6 +86,51 @@ test('a view is applied through the app actions in order', async () => {
   assert.ok(steps.some((step) => step.step === 'camera'));
 });
 
+test('a posted view sets its Recent Imagery area and day before the layer turns on', async () => {
+  const { calls, run } = recorder();
+  const params = [];
+  const view = createView({
+    camera: { lat: 30.3, lon: -97.7 },
+    layers: ['recent-imagery'],
+    recent_imagery: {
+      west: -97.9,
+      south: 30.1,
+      east: -97.5,
+      north: 30.5,
+      days: ['S30:2026-09-28'],
+    },
+  });
+  const show = (shown, accepted = true) =>
+    applyView(shown, {
+      viewer: fakeViewer(),
+      dataManager: {
+        ...fakeLayers(new Set()),
+        setLayerParams(id, values, { origin }) {
+          params.push([id, values, origin, calls.length]);
+          return accepted;
+        },
+      },
+      run,
+    });
+  const steps = await show(view);
+  assert.equal(params.length, 1);
+  const [id, values, origin, callsBefore] = params[0];
+  assert.equal(id, 'recent-imagery');
+  // Replayed, not the visitor's own choice, and ahead of the layer's switch.
+  assert.equal(origin, 'programmatic');
+  assert.equal(callsBefore, 0);
+  assert.equal(calls[0][0], 'set_layer_visibility');
+  assert.deepEqual(
+    [values.west, values.south, values.east, values.north, values.a, values.b],
+    [-9790000, 3010000, -9750000, 3050000, 'S30:2026-09-28', null],
+  );
+  assert.deepEqual(steps[0], { step: 'recent_imagery', ok: true });
+  assert.equal((await show(view, false))[0].ok, false);
+  params.length = 0;
+  await show(createView({ camera: view.camera, layers: view.layers }));
+  assert.equal(params.length, 0, 'a view without an area leaves the layer be');
+});
+
 test("a view's street-level step replays the sender's view: nothing it switches is the visitor's choice", async () => {
   const { options, run } = recorder();
   await applyView(
@@ -163,7 +209,7 @@ test('a posted view without a photo point opens its photos where the camera look
     },
   });
   windowRef.dispatchEvent(event);
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await remove.whenIdle();
   remove();
   const [, args] = calls.find(([name]) => name === 'show_street_level');
   // 319 m above the ground at -30° looks ~550 m ahead, not the ~3.3 km the
@@ -226,7 +272,7 @@ test('an embedded page takes views only from its parent and answers it', async (
     id: 4,
     view: { camera: { lat: 1, lon: 2 }, style: 'snow' },
   });
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await remove.whenIdle();
   assert.deepEqual(posted[1], {
     type: 'gev:view-applied',
     id: 2,
@@ -300,7 +346,7 @@ test('an inline panel opens a billed photo only for a view whose result is fresh
       });
       windowRef.dispatchEvent(event);
     }
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await remove.whenIdle();
     assert.deepEqual(
       calls
         .filter(([name]) => name === 'show_street_level')
@@ -352,7 +398,7 @@ test('an app loaded inline into a panel page talks through its own window', asyn
       data: { type: 'gev:view', id: 7, view: { camera: { lat: 1, lon: 2 } } },
     });
     windowRef.dispatchEvent(event);
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await remove.whenIdle();
     assert.equal(posted[1].id, 7);
     assert.equal(posted[1].ok, true);
     remove();
@@ -666,6 +712,24 @@ test('a plain link never auto-loads a billed photo: it arms the panel and says s
   const toasts = [];
   const panels = [];
   const revealed = [];
+  const scrolled = [];
+  const linkWindow = new EventTarget();
+  const container = {};
+  const finder = createLayerFinder();
+  finder.select({ query: 'flights' });
+  const detachFinder = bindLayerFinder(container, finder);
+  const row = {
+    parentElement: container,
+    classList: {
+      contains: (name) => name === 'is-filtered' && finder.narrowed.value,
+    },
+    scrollIntoView: (options) =>
+      scrolled.push([options, finder.narrowed.value]),
+  };
+  linkWindow.document = {
+    querySelector: (selector) =>
+      selector === '#data-toggles [data-layer-id="street-level"]' ? row : null,
+  };
   const { calls, run } = recorder({
     show_street_level: () => ({ ok: true, armed: true }),
   });
@@ -684,7 +748,7 @@ test('a plain link never auto-loads a billed photo: it arms the panel and says s
       search: '',
       hash: '#v=2&lat=1&lon=2&map=photoreal&sl=google,38.57986,-121.49372',
     },
-    windowRef: new EventTarget(),
+    windowRef: linkWindow,
   });
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(calls[0][1].autoOpen, false);
@@ -693,10 +757,16 @@ test('a plain link never auto-loads a billed photo: it arms the panel and says s
   ]);
   assert.deepEqual(
     panels,
-    [['street-level-panel', false, { explicit: true, persist: false }]],
-    "the panel opens so OPEN is in view, without saving the layout as the recipient's",
+    [['data-panel', false, { explicit: true, persist: false }]],
+    "Data Layers opens so OPEN (on Street Level's row) is in view, without saving the layout as the recipient's",
   );
-  assert.deepEqual(revealed, ['street-level-panel'], 'its phone sheet too');
+  assert.deepEqual(revealed, ['data-panel'], 'its phone sheet too');
+  detachFinder();
+  assert.deepEqual(
+    scrolled,
+    [[{ block: 'center' }, false]],
+    "Street Level's row is visible before it scrolls into view",
+  );
   // Adding ?embed=1 to a published link does not lift the gate: the page is
   // still a plain top-level load.
   const framedToasts = [];
